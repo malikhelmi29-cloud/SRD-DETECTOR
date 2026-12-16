@@ -1,8 +1,10 @@
 package com.surendramaran.yolov9tflite
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.graphics.Matrix
 import android.os.Bundle
 import android.util.Log
@@ -17,7 +19,6 @@ import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.app.ActivityCompat
-import androidx.core.content.ContentProviderCompat.requireContext
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -27,6 +28,7 @@ import com.surendramaran.yolov9tflite.Constants.MODEL_PATH
 import com.surendramaran.yolov9tflite.databinding.ActivityMainBinding
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
@@ -40,8 +42,16 @@ class MainActivity : AppCompatActivity(), Detector.DetectorListener {
     private var cameraProvider: ProcessCameraProvider? = null
 
     private var detector: Detector? = null
-
     private lateinit var cameraExecutor: ExecutorService
+
+    @Volatile
+    private var latestFrameBitmap: Bitmap? = null
+
+    @Volatile
+    private var latestBoxes: List<BoundingBox> = emptyList()
+
+    private var lastAutoCaptureTime = 0L
+    private val autoCaptureCooldownMs = 4000L
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -79,33 +89,60 @@ class MainActivity : AppCompatActivity(), Detector.DetectorListener {
                     detector?.restart(isGpu = isChecked)
                 }
                 if (isChecked) {
-                    buttonView.setBackgroundColor(ContextCompat.getColor(baseContext, R.color.orange))
+                    buttonView.background.setTint(ContextCompat.getColor(baseContext, R.color.orange))
                 } else {
-                    buttonView.setBackgroundColor(ContextCompat.getColor(baseContext, R.color.gray))
+                    buttonView.background.setTint(Color.parseColor("#334155"))
                 }
             }
+
+            btnManualSnap.setOnClickListener {
+                val frame = latestFrameBitmap
+                val boxes = latestBoxes
+                if (frame != null && boxes.isNotEmpty()) {
+                    cameraExecutor.execute {
+                        ViolationStorage.saveEvidence(this@MainActivity, frame, boxes, boxes[0])
+                        runOnUiThread {
+                            updateLogsButtonCount()
+                            Toast.makeText(this@MainActivity, "Logged detection frame!", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                } else {
+                    Toast.makeText(this@MainActivity, "No active bounding box to log.", Toast.LENGTH_SHORT).show()
+                }
+            }
+
+            btnMediaAudit.setOnClickListener {
+                startActivity(Intent(this@MainActivity, MediaAuditActivity::class.java))
+            }
+
+            btnOpenLogs.setOnClickListener {
+                startActivity(Intent(this@MainActivity, LogsActivity::class.java))
+            }
         }
+    }
+
+    private fun updateLogsButtonCount() {
+        val count = ViolationStorage.getCount(this)
+        binding.btnOpenLogs.text = String.format(Locale.US, "Logs (%d)", count)
     }
 
     private fun startCamera() {
         val cameraProviderFuture = ProcessCameraProvider.getInstance(baseContext)
         cameraProviderFuture.addListener({
-            cameraProvider  = cameraProviderFuture.get()
+            cameraProvider = cameraProviderFuture.get()
             bindCameraUseCases()
         }, ContextCompat.getMainExecutor(this))
     }
 
     private fun bindCameraUseCases() {
         val cameraProvider = cameraProvider ?: throw IllegalStateException("Camera initialization failed.")
-
         val rotation = binding.viewFinder.display.rotation
 
-        val cameraSelector = CameraSelector
-            .Builder()
+        val cameraSelector = CameraSelector.Builder()
             .requireLensFacing(CameraSelector.LENS_FACING_BACK)
             .build()
 
-        preview =  Preview.Builder()
+        preview = Preview.Builder()
             .setTargetAspectRatio(AspectRatio.RATIO_4_3)
             .setTargetRotation(rotation)
             .build()
@@ -118,25 +155,17 @@ class MainActivity : AppCompatActivity(), Detector.DetectorListener {
             .build()
 
         imageAnalyzer?.setAnalyzer(cameraExecutor) { imageProxy ->
-            val bitmapBuffer =
-                Bitmap.createBitmap(
-                    imageProxy.width,
-                    imageProxy.height,
-                    Bitmap.Config.ARGB_8888
-                )
+            val bitmapBuffer = Bitmap.createBitmap(
+                imageProxy.width,
+                imageProxy.height,
+                Bitmap.Config.ARGB_8888
+            )
             imageProxy.use { bitmapBuffer.copyPixelsFromBuffer(imageProxy.planes[0].buffer) }
-            imageProxy.close()
 
             val matrix = Matrix().apply {
                 postRotate(imageProxy.imageInfo.rotationDegrees.toFloat())
-
                 if (isFrontCamera) {
-                    postScale(
-                        -1f,
-                        1f,
-                        imageProxy.width.toFloat(),
-                        imageProxy.height.toFloat()
-                    )
+                    postScale(-1f, 1f, imageProxy.width.toFloat(), imageProxy.height.toFloat())
                 }
             }
 
@@ -145,6 +174,7 @@ class MainActivity : AppCompatActivity(), Detector.DetectorListener {
                 matrix, true
             )
 
+            latestFrameBitmap = rotatedBitmap
             detector?.detect(rotatedBitmap)
         }
 
@@ -157,12 +187,10 @@ class MainActivity : AppCompatActivity(), Detector.DetectorListener {
                 preview,
                 imageAnalyzer
             )
-
             preview?.surfaceProvider = binding.viewFinder.surfaceProvider
-        } catch(exc: Exception) {
+        } catch (exc: Exception) {
             Log.e(TAG, "Use case binding failed", exc)
         }
-
     }
 
     private fun allPermissionsGranted() = REQUIRED_PERMISSIONS.all {
@@ -170,45 +198,87 @@ class MainActivity : AppCompatActivity(), Detector.DetectorListener {
     }
 
     private val requestPermissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestMultiplePermissions()) {
-        if (it[Manifest.permission.CAMERA] == true) { startCamera() }
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        if (it[Manifest.permission.CAMERA] == true) {
+            startCamera()
+        }
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        detector?.close()
         cameraExecutor.shutdown()
+        detector?.close()
     }
 
     override fun onResume() {
         super.onResume()
-        if (allPermissionsGranted()){
+        updateLogsButtonCount()
+        if (allPermissionsGranted()) {
             startCamera()
         } else {
             requestPermissionLauncher.launch(REQUIRED_PERMISSIONS)
         }
     }
 
-    companion object {
-        private const val TAG = "Camera"
-        private const val REQUEST_CODE_PERMISSIONS = 10
-        private val REQUIRED_PERMISSIONS = mutableListOf (
-            Manifest.permission.CAMERA
-        ).toTypedArray()
-    }
-
     override fun onEmptyDetect() {
+        latestBoxes = emptyList()
         runOnUiThread {
             binding.overlay.clear()
+            binding.tvStatusTitle.text = "Scanning Corridor..."
+            binding.tvComplianceBadge.text = "READY"
+            binding.tvComplianceBadge.background.setTint(Color.parseColor("#334155"))
+            binding.tvDetectedDetail.text = "Monitoring: Baju Kurung, Blazer, Necktie, Casual Top"
         }
     }
 
     override fun onDetect(boundingBoxes: List<BoundingBox>, inferenceTime: Long) {
+        latestBoxes = boundingBoxes
+
+        val violationBox = boundingBoxes.firstOrNull {
+            ViolationStorage.isViolationClass(it.clsName) && it.cnf >= 0.65f
+        }
+
+        var autoLoggedNow = false
+
+        if (violationBox != null && binding.switchAutoLog.isChecked) {
+            val now = System.currentTimeMillis()
+            val frame = latestFrameBitmap
+            if (frame != null && now - lastAutoCaptureTime > autoCaptureCooldownMs) {
+                lastAutoCaptureTime = now
+                ViolationStorage.saveEvidence(this, frame, boundingBoxes, violationBox)
+                autoLoggedNow = true
+            }
+        }
+
         runOnUiThread {
             binding.inferenceTime.text = "${inferenceTime}ms"
             binding.overlay.apply {
                 setResults(boundingBoxes)
                 invalidate()
+            }
+
+            if (violationBox != null) {
+                binding.tvStatusTitle.text = "Improper Attire Detected"
+                binding.tvComplianceBadge.text = "VIOLATION"
+                binding.tvComplianceBadge.background.setTint(Color.parseColor("#DC2626"))
+                binding.tvDetectedDetail.text = String.format(
+                    Locale.US, "Flagged: %s (%.0f%%)",
+                    violationBox.clsName.uppercase(Locale.US), violationBox.cnf * 100f
+                )
+            } else if (boundingBoxes.isNotEmpty()) {
+                val top = boundingBoxes[0]
+                binding.tvStatusTitle.text = "Dress Code Compliant"
+                binding.tvComplianceBadge.text = "PASS"
+                binding.tvComplianceBadge.background.setTint(Color.parseColor("#059669"))
+                binding.tvDetectedDetail.text = String.format(
+                    Locale.US, "Verified: %s (%.0f%%)",
+                    top.clsName.uppercase(Locale.US), top.cnf * 100f
+                )
+            }
+
+            if (autoLoggedNow) {
+                updateLogsButtonCount()
             }
         }
     }
@@ -217,5 +287,13 @@ class MainActivity : AppCompatActivity(), Detector.DetectorListener {
         lifecycleScope.launch(Dispatchers.Main) {
             Toast.makeText(baseContext, message, Toast.LENGTH_LONG).show()
         }
+    }
+
+    companion object {
+        private const val TAG = "Camera"
+        private const val REQUEST_CODE_PERMISSIONS = 10
+        private val REQUIRED_PERMISSIONS = mutableListOf(
+            Manifest.permission.CAMERA
+        ).toTypedArray()
     }
 }

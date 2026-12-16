@@ -3,6 +3,7 @@ package com.surendramaran.yolov9tflite
 import android.content.Context
 import android.graphics.Bitmap
 import android.os.SystemClock
+import android.util.Log
 import com.surendramaran.yolov9tflite.MetaData.extractNamesFromLabelFile
 import com.surendramaran.yolov9tflite.MetaData.extractNamesFromMetadata
 import org.tensorflow.lite.DataType
@@ -15,10 +16,6 @@ import org.tensorflow.lite.support.common.ops.NormalizeOp
 import org.tensorflow.lite.support.image.ImageProcessor
 import org.tensorflow.lite.support.image.TensorImage
 import org.tensorflow.lite.support.tensorbuffer.TensorBuffer
-import java.io.BufferedReader
-import java.io.IOException
-import java.io.InputStream
-import java.io.InputStreamReader
 
 class Detector(
     private val context: Context,
@@ -29,12 +26,14 @@ class Detector(
 ) {
 
     private var interpreter: Interpreter
+    private var gpuDelegate: GpuDelegate? = null
     private var labels = mutableListOf<String>()
 
     private var tensorWidth = 0
     private var tensorHeight = 0
     private var numChannel = 0
     private var numElements = 0
+    private var outputShape = intArrayOf()
 
     private val imageProcessor = ImageProcessor.Builder()
         .add(NormalizeOp(INPUT_MEAN, INPUT_STANDARD_DEVIATION))
@@ -44,10 +43,11 @@ class Detector(
     init {
         val compatList = CompatibilityList()
 
-        val options = Interpreter.Options().apply{
-            if(compatList.isDelegateSupportedOnThisDevice){
+        val options = Interpreter.Options().apply {
+            if (compatList.isDelegateSupportedOnThisDevice) {
                 val delegateOptions = compatList.bestOptionsForThisDevice
-                this.addDelegate(GpuDelegate(delegateOptions))
+                gpuDelegate = GpuDelegate(delegateOptions)
+                this.addDelegate(gpuDelegate)
             } else {
                 this.setNumThreads(4)
             }
@@ -67,40 +67,47 @@ class Detector(
         }
 
         val inputShape = interpreter.getInputTensor(0)?.shape()
-        val outputShape = interpreter.getOutputTensor(0)?.shape()
+        val outShape = interpreter.getOutputTensor(0)?.shape()
 
         if (inputShape != null) {
             tensorWidth = inputShape[1]
             tensorHeight = inputShape[2]
 
-            // If in case input shape is in format of [1, 3, ..., ...]
             if (inputShape[1] == 3) {
                 tensorWidth = inputShape[2]
                 tensorHeight = inputShape[3]
             }
         }
 
-        if (outputShape != null) {
-            numChannel = outputShape[1]
-            numElements = outputShape[2]
+        if (outShape != null) {
+            outputShape = outShape
+            numChannel = outShape[1]
+            numElements = outShape[2]
         }
+
+        Log.d("YOLO_DEBUG", "Input: ${inputShape?.contentToString()}, Type: ${interpreter.getInputTensor(0).dataType()}")
+        Log.d("YOLO_DEBUG", "Output: ${outputShape.contentToString()}, Type: ${interpreter.getOutputTensor(0).dataType()}")
+        Log.d("YOLO_DEBUG", "Labels: $labels")
     }
 
     fun restart(isGpu: Boolean) {
         interpreter.close()
+        gpuDelegate?.close()
+        gpuDelegate = null
 
         val options = if (isGpu) {
             val compatList = CompatibilityList()
-            Interpreter.Options().apply{
-                if(compatList.isDelegateSupportedOnThisDevice){
+            Interpreter.Options().apply {
+                if (compatList.isDelegateSupportedOnThisDevice) {
                     val delegateOptions = compatList.bestOptionsForThisDevice
-                    this.addDelegate(GpuDelegate(delegateOptions))
+                    gpuDelegate = GpuDelegate(delegateOptions)
+                    this.addDelegate(gpuDelegate)
                 } else {
                     this.setNumThreads(4)
                 }
             }
         } else {
-            Interpreter.Options().apply{
+            Interpreter.Options().apply {
                 this.setNumThreads(4)
             }
         }
@@ -111,13 +118,12 @@ class Detector(
 
     fun close() {
         interpreter.close()
+        gpuDelegate?.close()
+        gpuDelegate = null
     }
 
     fun detect(frame: Bitmap) {
-        if (tensorWidth == 0) return
-        if (tensorHeight == 0) return
-        if (numChannel == 0) return
-        if (numElements == 0) return
+        if (tensorWidth == 0 || tensorHeight == 0 || numChannel == 0 || numElements == 0) return
 
         var inferenceTime = SystemClock.uptimeMillis()
 
@@ -128,7 +134,7 @@ class Detector(
         val processedImage = imageProcessor.process(tensorImage)
         val imageBuffer = processedImage.buffer
 
-        val output = TensorBuffer.createFixedSize(intArrayOf(1, numChannel, numElements), OUTPUT_IMAGE_TYPE)
+        val output = TensorBuffer.createFixedSize(outputShape, OUTPUT_IMAGE_TYPE)
         interpreter.run(imageBuffer, output.buffer)
 
         val bestBoxes = bestBox(output.floatArray)
@@ -142,46 +148,124 @@ class Detector(
         detectorListener.onDetect(bestBoxes, inferenceTime)
     }
 
-    private fun bestBox(array: FloatArray) : List<BoundingBox>? {
+    fun detectSync(frame: Bitmap): List<BoundingBox> {
+        if (tensorWidth == 0 || tensorHeight == 0 || numChannel == 0 || numElements == 0) {
+            return emptyList()
+        }
 
+        val resizedBitmap = Bitmap.createScaledBitmap(frame, tensorWidth, tensorHeight, false)
+
+        val tensorImage = TensorImage(INPUT_IMAGE_TYPE)
+        tensorImage.load(resizedBitmap)
+        val processedImage = imageProcessor.process(tensorImage)
+
+        val output = TensorBuffer.createFixedSize(outputShape, OUTPUT_IMAGE_TYPE)
+        interpreter.run(processedImage.buffer, output.buffer)
+
+        return bestBox(output.floatArray) ?: emptyList()
+    }
+
+    private fun bestBox(array: FloatArray): List<BoundingBox>? {
         val boundingBoxes = mutableListOf<BoundingBox>()
+        if (outputShape.size < 3) return null
 
-        for (c in 0 until numElements) {
+        val dim1 = outputShape[1]
+        val dim2 = outputShape[2]
+
+        // Case 1: Post-NMS format [1, 300, 6] -> (x1, y1, x2, y2, conf, cls)
+        if (dim2 == 6) {
+            for (i in 0 until dim1) {
+                val offset = i * 6
+                val conf = array[offset + 4]
+                val maxIdx = array[offset + 5].toInt()
+                if (conf > CONFIDENCE_THRESHOLD && maxIdx in labels.indices) {
+                    var x1 = array[offset]
+                    var y1 = array[offset + 1]
+                    var x2 = array[offset + 2]
+                    var y2 = array[offset + 3]
+
+                    if (x2 > 2.0F || y2 > 2.0F) {
+                        x1 /= tensorWidth.toFloat()
+                        y1 /= tensorHeight.toFloat()
+                        x2 /= tensorWidth.toFloat()
+                        y2 /= tensorHeight.toFloat()
+                    }
+
+                    x1 = x1.coerceIn(0F, 1F)
+                    y1 = y1.coerceIn(0F, 1F)
+                    x2 = x2.coerceIn(0F, 1F)
+                    y2 = y2.coerceIn(0F, 1F)
+
+                    val clampedW = x2 - x1
+                    val clampedH = y2 - y1
+                    val boxArea = clampedW * clampedH
+
+                    // Reject tiny noise (< 2% side) AND giant full-frame false positives (>= 82% area)
+                    if (clampedW > 0.02F && clampedH > 0.02F && boxArea < 0.82F) {
+                        boundingBoxes.add(
+                            BoundingBox(
+                                x1 = x1, y1 = y1, x2 = x2, y2 = y2,
+                                cx = (x1 + x2) / 2F, cy = (y1 + y2) / 2F,
+                                w = clampedW, h = clampedH,
+                                cnf = conf, cls = maxIdx, clsName = labels[maxIdx]
+                            )
+                        )
+                    }
+                }
+            }
+            return if (boundingBoxes.isEmpty()) null else boundingBoxes
+        }
+
+        // Case 2: Standard [1, 8, 8400] OR Transposed [1, 8400, 8]
+        val isTransposed = dim1 > dim2
+        val numAnchors = if (isTransposed) dim1 else dim2
+        val stride = if (isTransposed) dim2 else dim1
+
+        for (c in 0 until numAnchors) {
             var maxConf = CONFIDENCE_THRESHOLD
             var maxIdx = -1
-            var j = 4
-            var arrayIdx = c + numElements * j
-            while (j < numChannel){
-                if (array[arrayIdx] > maxConf) {
-                    maxConf = array[arrayIdx]
+
+            for (j in 4 until stride) {
+                val conf = if (isTransposed) array[c * stride + j] else array[c + numAnchors * j]
+                if (conf > maxConf) {
+                    maxConf = conf
                     maxIdx = j - 4
                 }
-                j++
-                arrayIdx += numElements
             }
 
-            if (maxConf > CONFIDENCE_THRESHOLD) {
-                val clsName = labels[maxIdx]
-                val cx = array[c] // 0
-                val cy = array[c + numElements] // 1
-                val w = array[c + numElements * 2]
-                val h = array[c + numElements * 3]
-                val x1 = cx - (w/2F)
-                val y1 = cy - (h/2F)
-                val x2 = cx + (w/2F)
-                val y2 = cy + (h/2F)
-                if (x1 < 0F || x1 > 1F) continue
-                if (y1 < 0F || y1 > 1F) continue
-                if (x2 < 0F || x2 > 1F) continue
-                if (y2 < 0F || y2 > 1F) continue
+            if (maxConf > CONFIDENCE_THRESHOLD && maxIdx in labels.indices) {
+                var cx = if (isTransposed) array[c * stride] else array[c]
+                var cy = if (isTransposed) array[c * stride + 1] else array[c + numAnchors]
+                var w = if (isTransposed) array[c * stride + 2] else array[c + numAnchors * 2]
+                var h = if (isTransposed) array[c * stride + 3] else array[c + numAnchors * 3]
 
-                boundingBoxes.add(
-                    BoundingBox(
-                        x1 = x1, y1 = y1, x2 = x2, y2 = y2,
-                        cx = cx, cy = cy, w = w, h = h,
-                        cnf = maxConf, cls = maxIdx, clsName = clsName
+                if (cx > 2.0F || cy > 2.0F || w > 2.0F || h > 2.0F) {
+                    cx /= tensorWidth.toFloat()
+                    cy /= tensorHeight.toFloat()
+                    w /= tensorWidth.toFloat()
+                    h /= tensorHeight.toFloat()
+                }
+
+                val x1 = (cx - w / 2F).coerceIn(0F, 1F)
+                val y1 = (cy - h / 2F).coerceIn(0F, 1F)
+                val x2 = (cx + w / 2F).coerceIn(0F, 1F)
+                val y2 = (cy + h / 2F).coerceIn(0F, 1F)
+
+                val clampedW = x2 - x1
+                val clampedH = y2 - y1
+                val boxArea = clampedW * clampedH
+
+                // Reject tiny noise (< 2% side) AND giant full-frame false positives (>= 82% area)
+                if (clampedW > 0.02F && clampedH > 0.02F && boxArea < 0.82F) {
+                    boundingBoxes.add(
+                        BoundingBox(
+                            x1 = x1, y1 = y1, x2 = x2, y2 = y2,
+                            cx = (x1 + x2) / 2F, cy = (y1 + y2) / 2F,
+                            w = clampedW, h = clampedH,
+                            cnf = maxConf, cls = maxIdx, clsName = labels[maxIdx]
+                        )
                     )
-                )
+                }
             }
         }
 
@@ -190,11 +274,11 @@ class Detector(
         return applyNMS(boundingBoxes)
     }
 
-    private fun applyNMS(boxes: List<BoundingBox>) : MutableList<BoundingBox> {
+    private fun applyNMS(boxes: List<BoundingBox>): MutableList<BoundingBox> {
         val sortedBoxes = boxes.sortedByDescending { it.cnf }.toMutableList()
         val selectedBoxes = mutableListOf<BoundingBox>()
 
-        while(sortedBoxes.isNotEmpty()) {
+        while (sortedBoxes.isNotEmpty()) {
             val first = sortedBoxes.first()
             selectedBoxes.add(first)
             sortedBoxes.remove(first)
@@ -220,7 +304,8 @@ class Detector(
         val intersectionArea = maxOf(0F, x2 - x1) * maxOf(0F, y2 - y1)
         val box1Area = box1.w * box1.h
         val box2Area = box2.w * box2.h
-        return intersectionArea / (box1Area + box2Area - intersectionArea)
+        val unionArea = box1Area + box2Area - intersectionArea
+        return if (unionArea <= 0F) 0F else intersectionArea / unionArea
     }
 
     interface DetectorListener {
@@ -233,7 +318,7 @@ class Detector(
         private const val INPUT_STANDARD_DEVIATION = 255f
         private val INPUT_IMAGE_TYPE = DataType.FLOAT32
         private val OUTPUT_IMAGE_TYPE = DataType.FLOAT32
-        private const val CONFIDENCE_THRESHOLD = 0.3F
+        private const val CONFIDENCE_THRESHOLD = 0.65F
         private const val IOU_THRESHOLD = 0.5F
     }
 }
