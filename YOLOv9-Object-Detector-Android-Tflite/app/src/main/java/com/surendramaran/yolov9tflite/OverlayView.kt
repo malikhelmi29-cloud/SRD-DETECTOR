@@ -57,8 +57,8 @@ class OverlayView(context: Context?, attrs: AttributeSet?) : View(context, attrs
             val right = it.x2 * width
             val bottom = it.y2 * height
 
-            // Crimson Red for casual_top (violation), Emerald Green for compliant attire
-            val isViolation = it.clsName.equals("casual_top", ignoreCase = true)
+            // Crimson Red for violation / non_compliant, Emerald Green for compliant attire
+            val isViolation = ViolationStorage.isViolationClass(it.clsName)
             val statusColor = if (isViolation) {
                 Color.parseColor("#EF4444")
             } else {

@@ -7,6 +7,7 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Matrix
 import android.os.Bundle
+import android.os.SystemClock
 import android.util.Log
 import android.widget.Toast
 import androidx.activity.enableEdgeToEdge
@@ -25,6 +26,8 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.lifecycleScope
 import com.surendramaran.yolov9tflite.Constants.LABELS_PATH
 import com.surendramaran.yolov9tflite.Constants.MODEL_PATH
+import com.surendramaran.yolov9tflite.Constants.PERSON_LABELS_PATH
+import com.surendramaran.yolov9tflite.Constants.PERSON_MODEL_PATH
 import com.surendramaran.yolov9tflite.databinding.ActivityMainBinding
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -41,8 +44,11 @@ class MainActivity : AppCompatActivity(), Detector.DetectorListener {
     private var camera: Camera? = null
     private var cameraProvider: ProcessCameraProvider? = null
 
-    private var detector: Detector? = null
+    private var personDetector: Detector? = null
+    private var dressDetector: Detector? = null
     private lateinit var cameraExecutor: ExecutorService
+
+    private val compliantClasses = setOf("baju_kurung", "blazer", "necktie")
 
     @Volatile
     private var latestFrameBitmap: Bitmap? = null
@@ -68,9 +74,27 @@ class MainActivity : AppCompatActivity(), Detector.DetectorListener {
         cameraExecutor = Executors.newSingleThreadExecutor()
 
         cameraExecutor.execute {
-            detector = Detector(baseContext, MODEL_PATH, LABELS_PATH, this) {
-                toast(it)
-            }
+            // Stage 1: Human gatekeeper (COCO yolov8n.tflite)
+            personDetector = Detector(
+                context = baseContext,
+                modelPath = PERSON_MODEL_PATH,
+                labelPath = PERSON_LABELS_PATH,
+                detectorListener = this,
+                message = { toast(it) },
+                confidenceThreshold = 0.50F,
+                maxBoxArea = 0.98F
+            )
+
+            // Stage 2: Custom SRD dress code detector (model.tflite)
+            dressDetector = Detector(
+                context = baseContext,
+                modelPath = MODEL_PATH,
+                labelPath = LABELS_PATH,
+                detectorListener = this,
+                message = { toast(it) },
+                confidenceThreshold = 0.45F,
+                maxBoxArea = 0.85F
+            )
         }
 
         if (allPermissionsGranted()) {
@@ -86,7 +110,8 @@ class MainActivity : AppCompatActivity(), Detector.DetectorListener {
         binding.apply {
             isGpu.setOnCheckedChangeListener { buttonView, isChecked ->
                 cameraExecutor.submit {
-                    detector?.restart(isGpu = isChecked)
+                    personDetector?.restart(isGpu = isChecked)
+                    dressDetector?.restart(isGpu = isChecked)
                 }
                 if (isChecked) {
                     buttonView.background.setTint(ContextCompat.getColor(baseContext, R.color.orange))
@@ -175,7 +200,7 @@ class MainActivity : AppCompatActivity(), Detector.DetectorListener {
             )
 
             latestFrameBitmap = rotatedBitmap
-            detector?.detect(rotatedBitmap)
+            runTwoStageDetection(rotatedBitmap)
         }
 
         cameraProvider.unbindAll()
@@ -190,6 +215,85 @@ class MainActivity : AppCompatActivity(), Detector.DetectorListener {
             preview?.surfaceProvider = binding.viewFinder.surfaceProvider
         } catch (exc: Exception) {
             Log.e(TAG, "Use case binding failed", exc)
+        }
+    }
+
+    private fun runTwoStageDetection(frame: Bitmap) {
+        val pDetector = personDetector ?: return
+        val dDetector = dressDetector ?: return
+
+        val startTime = SystemClock.uptimeMillis()
+
+        // STAGE 1: Detect humans only
+        val persons = pDetector.detectSync(frame).filter {
+            it.clsName.equals("person", ignoreCase = true)
+        }
+
+        // Gatekeeper: If no human is in frame, stay idle and clear overlay
+        if (persons.isEmpty()) {
+            onEmptyDetect()
+            return
+        }
+
+        // STAGE 2: Crop each detected human & scan their attire
+        val finalBoxes = mutableListOf<BoundingBox>()
+        val imgW = frame.width
+        val imgH = frame.height
+
+        for (person in persons) {
+            val left = (person.x1 * imgW).toInt().coerceIn(0, imgW - 1)
+            val top = (person.y1 * imgH).toInt().coerceIn(0, imgH - 1)
+            val right = (person.x2 * imgW).toInt().coerceIn(left + 1, imgW)
+            val bottom = (person.y2 * imgH).toInt().coerceIn(top + 1, imgH)
+
+            val cropW = right - left
+            val cropH = bottom - top
+            if (cropW < 24 || cropH < 24) continue
+
+            val personCrop = Bitmap.createBitmap(frame, left, top, cropW, cropH)
+            val rawClothes = dDetector.detectSync(personCrop)
+            personCrop.recycle()
+
+            val validItems = rawClothes.filter {
+                it.clsName.lowercase(Locale.US) in compliantClasses
+            }
+
+            if (validItems.isNotEmpty()) {
+                // COMPLIANT: Draw GREEN box on the specific valid wear (baju_kurung, blazer, necktie)
+                for (item in validItems) {
+                    val gx1 = ((left + item.x1 * cropW) / imgW.toFloat()).coerceIn(0F, 1F)
+                    val gy1 = ((top + item.y1 * cropH) / imgH.toFloat()).coerceIn(0F, 1F)
+                    val gx2 = ((left + item.x2 * cropW) / imgW.toFloat()).coerceIn(0F, 1F)
+                    val gy2 = ((top + item.y2 * cropH) / imgH.toFloat()).coerceIn(0F, 1F)
+
+                    finalBoxes.add(
+                        BoundingBox(
+                            x1 = gx1, y1 = gy1, x2 = gx2, y2 = gy2,
+                            cx = (gx1 + gx2) / 2F, cy = (gy1 + gy2) / 2F,
+                            w = gx2 - gx1, h = gy2 - gy1,
+                            cnf = item.cnf, cls = item.cls, clsName = item.clsName
+                        )
+                    )
+                }
+            } else {
+                // NON-COMPLIANT: Draw RED box over the human
+                finalBoxes.add(
+                    BoundingBox(
+                        x1 = person.x1, y1 = person.y1, x2 = person.x2, y2 = person.y2,
+                        cx = person.cx, cy = person.cy,
+                        w = person.w, h = person.h,
+                        cnf = person.cnf, cls = -1, clsName = "non_compliant"
+                    )
+                )
+            }
+        }
+
+        val totalInferenceTime = SystemClock.uptimeMillis() - startTime
+
+        if (finalBoxes.isEmpty()) {
+            onEmptyDetect()
+        } else {
+            onDetect(finalBoxes, totalInferenceTime)
         }
     }
 
@@ -208,7 +312,8 @@ class MainActivity : AppCompatActivity(), Detector.DetectorListener {
     override fun onDestroy() {
         super.onDestroy()
         cameraExecutor.shutdown()
-        detector?.close()
+        personDetector?.close()
+        dressDetector?.close()
     }
 
     override fun onResume() {
@@ -228,7 +333,7 @@ class MainActivity : AppCompatActivity(), Detector.DetectorListener {
             binding.tvStatusTitle.text = "Scanning Corridor..."
             binding.tvComplianceBadge.text = "READY"
             binding.tvComplianceBadge.background.setTint(Color.parseColor("#334155"))
-            binding.tvDetectedDetail.text = "Monitoring: Baju Kurung, Blazer, Necktie, Casual Top"
+            binding.tvDetectedDetail.text = "Waiting for human subject..."
         }
     }
 
@@ -236,7 +341,7 @@ class MainActivity : AppCompatActivity(), Detector.DetectorListener {
         latestBoxes = boundingBoxes
 
         val violationBox = boundingBoxes.firstOrNull {
-            ViolationStorage.isViolationClass(it.clsName) && it.cnf >= 0.65f
+            ViolationStorage.isViolationClass(it.clsName)
         }
 
         var autoLoggedNow = false

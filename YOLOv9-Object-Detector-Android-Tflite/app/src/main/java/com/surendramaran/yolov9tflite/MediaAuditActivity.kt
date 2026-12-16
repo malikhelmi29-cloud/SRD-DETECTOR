@@ -26,6 +26,8 @@ import com.google.android.material.appbar.MaterialToolbar
 import com.google.android.material.button.MaterialButton
 import com.surendramaran.yolov9tflite.Constants.LABELS_PATH
 import com.surendramaran.yolov9tflite.Constants.MODEL_PATH
+import com.surendramaran.yolov9tflite.Constants.PERSON_LABELS_PATH
+import com.surendramaran.yolov9tflite.Constants.PERSON_MODEL_PATH
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -34,8 +36,11 @@ import java.util.Locale
 
 class MediaAuditActivity : AppCompatActivity() {
 
-    private var detector: Detector? = null
+    private var personDetector: Detector? = null
+    private var dressDetector: Detector? = null
     private var cameraPhotoUri: Uri? = null
+
+    private val compliantClasses = setOf("baju_kurung", "blazer", "necktie")
 
     private var annotatedBitmapResult: Bitmap? = null
     private var annotatedVideoFileResult: File? = null
@@ -83,11 +88,30 @@ class MediaAuditActivity : AppCompatActivity() {
         tvAuditSummary = findViewById(R.id.tvAuditSummary)
         btnSaveToGallery = findViewById(R.id.btnSaveToGallery)
 
+        val emptyListener = object : Detector.DetectorListener {
+            override fun onEmptyDetect() {}
+            override fun onDetect(boundingBoxes: List<BoundingBox>, inferenceTime: Long) {}
+        }
+
         lifecycleScope.launch(Dispatchers.IO) {
-            detector = Detector(baseContext, MODEL_PATH, LABELS_PATH, object : Detector.DetectorListener {
-                override fun onEmptyDetect() {}
-                override fun onDetect(boundingBoxes: List<BoundingBox>, inferenceTime: Long) {}
-            }) {}
+            personDetector = Detector(
+                context = baseContext,
+                modelPath = PERSON_MODEL_PATH,
+                labelPath = PERSON_LABELS_PATH,
+                detectorListener = emptyListener,
+                message = {},
+                confidenceThreshold = 0.50F,
+                maxBoxArea = 0.98F
+            )
+            dressDetector = Detector(
+                context = baseContext,
+                modelPath = MODEL_PATH,
+                labelPath = LABELS_PATH,
+                detectorListener = emptyListener,
+                message = {},
+                confidenceThreshold = 0.45F,
+                maxBoxArea = 0.85F
+            )
         }
 
         findViewById<MaterialButton>(R.id.btnPickPhoto).setOnClickListener {
@@ -110,6 +134,64 @@ class MediaAuditActivity : AppCompatActivity() {
         }
     }
 
+    private fun runTwoStageOnBitmap(frame: Bitmap, pDet: Detector, dDet: Detector): List<BoundingBox> {
+        val persons = pDet.detectSync(frame).filter {
+            it.clsName.equals("person", ignoreCase = true)
+        }
+        if (persons.isEmpty()) return emptyList()
+
+        val finalBoxes = mutableListOf<BoundingBox>()
+        val imgW = frame.width
+        val imgH = frame.height
+
+        for (person in persons) {
+            val left = (person.x1 * imgW).toInt().coerceIn(0, imgW - 1)
+            val top = (person.y1 * imgH).toInt().coerceIn(0, imgH - 1)
+            val right = (person.x2 * imgW).toInt().coerceIn(left + 1, imgW)
+            val bottom = (person.y2 * imgH).toInt().coerceIn(top + 1, imgH)
+
+            val cropW = right - left
+            val cropH = bottom - top
+            if (cropW < 24 || cropH < 24) continue
+
+            val personCrop = Bitmap.createBitmap(frame, left, top, cropW, cropH)
+            val rawClothes = dDet.detectSync(personCrop)
+            personCrop.recycle()
+
+            val validItems = rawClothes.filter {
+                it.clsName.lowercase(Locale.US) in compliantClasses
+            }
+
+            if (validItems.isNotEmpty()) {
+                for (item in validItems) {
+                    val gx1 = ((left + item.x1 * cropW) / imgW.toFloat()).coerceIn(0F, 1F)
+                    val gy1 = ((top + item.y1 * cropH) / imgH.toFloat()).coerceIn(0F, 1F)
+                    val gx2 = ((left + item.x2 * cropW) / imgW.toFloat()).coerceIn(0F, 1F)
+                    val gy2 = ((top + item.y2 * cropH) / imgH.toFloat()).coerceIn(0F, 1F)
+
+                    finalBoxes.add(
+                        BoundingBox(
+                            x1 = gx1, y1 = gy1, x2 = gx2, y2 = gy2,
+                            cx = (gx1 + gx2) / 2F, cy = (gy1 + gy2) / 2F,
+                            w = gx2 - gx1, h = gy2 - gy1,
+                            cnf = item.cnf, cls = item.cls, clsName = item.clsName
+                        )
+                    )
+                }
+            } else {
+                finalBoxes.add(
+                    BoundingBox(
+                        x1 = person.x1, y1 = person.y1, x2 = person.x2, y2 = person.y2,
+                        cx = person.cx, cy = person.cy,
+                        w = person.w, h = person.h,
+                        cnf = person.cnf, cls = -1, clsName = "non_compliant"
+                    )
+                )
+            }
+        }
+        return finalBoxes
+    }
+
     private fun processImageUri(uri: Uri) {
         loadingOverlay.visibility = View.VISIBLE
         tvProgressText.text = "Scanning image..."
@@ -117,16 +199,24 @@ class MediaAuditActivity : AppCompatActivity() {
         vvResultVideo.visibility = View.GONE
 
         lifecycleScope.launch(Dispatchers.IO) {
-            val source = ImageDecoder.createSource(contentResolver, uri)
-            val bitmap = ImageDecoder.decodeBitmap(source) { decoder, _, _ ->
-                decoder.isMutableRequired = true
+            val bitmap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val source = ImageDecoder.createSource(contentResolver, uri)
+                ImageDecoder.decodeBitmap(source) { decoder, _, _ ->
+                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                    decoder.isMutableRequired = true
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                MediaStore.Images.Media.getBitmap(contentResolver, uri)
+                    .copy(Bitmap.Config.ARGB_8888, true)
             }
 
-            val det = detector ?: return@launch
-            val boxes = det.detectSync(bitmap)
+            val pDet = personDetector ?: return@launch
+            val dDet = dressDetector ?: return@launch
+            val boxes = runTwoStageOnBitmap(bitmap, pDet, dDet)
             val annotated = ViolationStorage.renderAnnotatedBitmap(bitmap, boxes)
 
-            val violation = boxes.firstOrNull { ViolationStorage.isViolationClass(it.clsName) && it.cnf >= 0.65f }
+            val violation = boxes.firstOrNull { ViolationStorage.isViolationClass(it.clsName) }
             if (violation != null) {
                 ViolationStorage.saveEvidence(this@MediaAuditActivity, bitmap, boxes, violation)
             }
@@ -150,7 +240,7 @@ class MediaAuditActivity : AppCompatActivity() {
                         Locale.US, "COMPLIANT: %s (%.0f%%)",
                         boxes[0].clsName.uppercase(Locale.US), boxes[0].cnf * 100f
                     )
-                    else -> "No dress code items detected above 65% threshold."
+                    else -> "No human subjects detected in image."
                 }
             }
         }
@@ -162,8 +252,9 @@ class MediaAuditActivity : AppCompatActivity() {
         ivResultPhoto.visibility = View.GONE
 
         lifecycleScope.launch(Dispatchers.IO) {
-            val det = detector ?: return@launch
-            val result = VideoAnnotator.processVideo(this@MediaAuditActivity, uri, det) { pct ->
+            val pDet = personDetector ?: return@launch
+            val dDet = dressDetector ?: return@launch
+            val result = VideoAnnotator.processVideo(this@MediaAuditActivity, uri, pDet, dDet) { pct ->
                 runOnUiThread { tvProgressText.text = "Processing video... $pct%" }
             }
 
@@ -238,6 +329,7 @@ class MediaAuditActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        detector?.close()
+        personDetector?.close()
+        dressDetector?.close()
     }
 }

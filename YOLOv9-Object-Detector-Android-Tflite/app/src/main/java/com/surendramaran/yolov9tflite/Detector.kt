@@ -22,7 +22,9 @@ class Detector(
     private val modelPath: String,
     private val labelPath: String?,
     private val detectorListener: DetectorListener,
-    private val message: (String) -> Unit
+    private val message: (String) -> Unit,
+    private val confidenceThreshold: Float = 0.45F,
+    private val maxBoxArea: Float = 0.95F
 ) {
 
     private var interpreter: Interpreter
@@ -85,9 +87,9 @@ class Detector(
             numElements = outShape[2]
         }
 
-        Log.d("YOLO_DEBUG", "Input: ${inputShape?.contentToString()}, Type: ${interpreter.getInputTensor(0).dataType()}")
-        Log.d("YOLO_DEBUG", "Output: ${outputShape.contentToString()}, Type: ${interpreter.getOutputTensor(0).dataType()}")
-        Log.d("YOLO_DEBUG", "Labels: $labels")
+        Log.d("YOLO_DEBUG", "Model: $modelPath | Input: ${inputShape?.contentToString()}, Type: ${interpreter.getInputTensor(0).dataType()}")
+        Log.d("YOLO_DEBUG", "Model: $modelPath | Output: ${outputShape.contentToString()}, Type: ${interpreter.getOutputTensor(0).dataType()}")
+        Log.d("YOLO_DEBUG", "Model: $modelPath | Labels: $labels")
     }
 
     fun restart(isGpu: Boolean) {
@@ -178,7 +180,7 @@ class Detector(
                 val offset = i * 6
                 val conf = array[offset + 4]
                 val maxIdx = array[offset + 5].toInt()
-                if (conf > CONFIDENCE_THRESHOLD && maxIdx in labels.indices) {
+                if (conf > confidenceThreshold && maxIdx in labels.indices) {
                     var x1 = array[offset]
                     var y1 = array[offset + 1]
                     var x2 = array[offset + 2]
@@ -200,8 +202,7 @@ class Detector(
                     val clampedH = y2 - y1
                     val boxArea = clampedW * clampedH
 
-                    // Reject tiny noise (< 2% side) AND giant full-frame false positives (>= 82% area)
-                    if (clampedW > 0.02F && clampedH > 0.02F && boxArea < 0.82F) {
+                    if (clampedW > 0.02F && clampedH > 0.02F && boxArea < maxBoxArea) {
                         boundingBoxes.add(
                             BoundingBox(
                                 x1 = x1, y1 = y1, x2 = x2, y2 = y2,
@@ -222,7 +223,7 @@ class Detector(
         val stride = if (isTransposed) dim2 else dim1
 
         for (c in 0 until numAnchors) {
-            var maxConf = CONFIDENCE_THRESHOLD
+            var maxConf = confidenceThreshold
             var maxIdx = -1
 
             for (j in 4 until stride) {
@@ -233,7 +234,7 @@ class Detector(
                 }
             }
 
-            if (maxConf > CONFIDENCE_THRESHOLD && maxIdx in labels.indices) {
+            if (maxConf > confidenceThreshold && maxIdx in labels.indices) {
                 var cx = if (isTransposed) array[c * stride] else array[c]
                 var cy = if (isTransposed) array[c * stride + 1] else array[c + numAnchors]
                 var w = if (isTransposed) array[c * stride + 2] else array[c + numAnchors * 2]
@@ -255,8 +256,7 @@ class Detector(
                 val clampedH = y2 - y1
                 val boxArea = clampedW * clampedH
 
-                // Reject tiny noise (< 2% side) AND giant full-frame false positives (>= 82% area)
-                if (clampedW > 0.02F && clampedH > 0.02F && boxArea < 0.82F) {
+                if (clampedW > 0.02F && clampedH > 0.02F && boxArea < maxBoxArea) {
                     boundingBoxes.add(
                         BoundingBox(
                             x1 = x1, y1 = y1, x2 = x2, y2 = y2,
@@ -318,7 +318,6 @@ class Detector(
         private const val INPUT_STANDARD_DEVIATION = 255f
         private val INPUT_IMAGE_TYPE = DataType.FLOAT32
         private val OUTPUT_IMAGE_TYPE = DataType.FLOAT32
-        private const val CONFIDENCE_THRESHOLD = 0.65F
         private const val IOU_THRESHOLD = 0.5F
     }
 }

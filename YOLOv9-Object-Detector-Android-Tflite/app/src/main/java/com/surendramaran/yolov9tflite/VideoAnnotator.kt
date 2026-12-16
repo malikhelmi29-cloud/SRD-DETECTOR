@@ -10,8 +10,11 @@ import android.media.MediaMuxer
 import android.net.Uri
 import android.view.Surface
 import java.io.File
+import java.util.Locale
 
 object VideoAnnotator {
+
+    private val compliantClasses = setOf("baju_kurung", "blazer", "necktie")
 
     data class VideoAuditResult(
         val outputFile: File,
@@ -19,10 +22,73 @@ object VideoAnnotator {
         val violationFramesCount: Int
     )
 
+    private fun runTwoStageOnFrame(
+        frame: Bitmap,
+        personDetector: Detector,
+        dressDetector: Detector
+    ): List<BoundingBox> {
+        val persons = personDetector.detectSync(frame).filter {
+            it.clsName.equals("person", ignoreCase = true)
+        }
+        if (persons.isEmpty()) return emptyList()
+
+        val finalBoxes = mutableListOf<BoundingBox>()
+        val imgW = frame.width
+        val imgH = frame.height
+
+        for (person in persons) {
+            val left = (person.x1 * imgW).toInt().coerceIn(0, imgW - 1)
+            val top = (person.y1 * imgH).toInt().coerceIn(0, imgH - 1)
+            val right = (person.x2 * imgW).toInt().coerceIn(left + 1, imgW)
+            val bottom = (person.y2 * imgH).toInt().coerceIn(top + 1, imgH)
+
+            val cropW = right - left
+            val cropH = bottom - top
+            if (cropW < 24 || cropH < 24) continue
+
+            val personCrop = Bitmap.createBitmap(frame, left, top, cropW, cropH)
+            val rawClothes = dressDetector.detectSync(personCrop)
+            personCrop.recycle()
+
+            val validItems = rawClothes.filter {
+                it.clsName.lowercase(Locale.US) in compliantClasses
+            }
+
+            if (validItems.isNotEmpty()) {
+                for (item in validItems) {
+                    val gx1 = ((left + item.x1 * cropW) / imgW.toFloat()).coerceIn(0F, 1F)
+                    val gy1 = ((top + item.y1 * cropH) / imgH.toFloat()).coerceIn(0F, 1F)
+                    val gx2 = ((left + item.x2 * cropW) / imgW.toFloat()).coerceIn(0F, 1F)
+                    val gy2 = ((top + item.y2 * cropH) / imgH.toFloat()).coerceIn(0F, 1F)
+
+                    finalBoxes.add(
+                        BoundingBox(
+                            x1 = gx1, y1 = gy1, x2 = gx2, y2 = gy2,
+                            cx = (gx1 + gx2) / 2F, cy = (gy1 + gy2) / 2F,
+                            w = gx2 - gx1, h = gy2 - gy1,
+                            cnf = item.cnf, cls = item.cls, clsName = item.clsName
+                        )
+                    )
+                }
+            } else {
+                finalBoxes.add(
+                    BoundingBox(
+                        x1 = person.x1, y1 = person.y1, x2 = person.x2, y2 = person.y2,
+                        cx = person.cx, cy = person.cy,
+                        w = person.w, h = person.h,
+                        cnf = person.cnf, cls = -1, clsName = "non_compliant"
+                    )
+                )
+            }
+        }
+        return finalBoxes
+    }
+
     fun processVideo(
         context: Context,
         videoUri: Uri,
-        detector: Detector,
+        personDetector: Detector,
+        dressDetector: Detector,
         onProgress: (Int) -> Unit
     ): VideoAuditResult {
         val retriever = MediaMetadataRetriever()
@@ -106,11 +172,11 @@ object VideoAnnotator {
                 val rawFrame = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
                 if (rawFrame != null) {
                     val scaled = Bitmap.createScaledBitmap(rawFrame, outW, outH, true)
-                    val boxes = detector.detectSync(scaled)
+                    val boxes = runTwoStageOnFrame(scaled, personDetector, dressDetector)
                     val annotated = ViolationStorage.renderAnnotatedBitmap(scaled, boxes)
 
                     val violationBox = boxes.firstOrNull {
-                        ViolationStorage.isViolationClass(it.clsName) && it.cnf >= 0.65f
+                        ViolationStorage.isViolationClass(it.clsName)
                     }
                     if (violationBox != null) {
                         violationFrames++

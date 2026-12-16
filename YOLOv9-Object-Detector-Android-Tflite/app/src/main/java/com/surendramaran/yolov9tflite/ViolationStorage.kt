@@ -23,7 +23,9 @@ object ViolationStorage {
     )
 
     fun isViolationClass(className: String): Boolean {
-        return className.trim().equals("casual_top", ignoreCase = true)
+        val clean = className.trim()
+        return clean.equals("casual_top", ignoreCase = true) ||
+                clean.equals("non_compliant", ignoreCase = true)
     }
 
     fun renderAnnotatedBitmap(source: Bitmap, boxes: List<BoundingBox>): Bitmap {
@@ -67,7 +69,6 @@ object ViolationStorage {
             val textW = textPaint.measureText(caption)
             val textH = textPaint.textSize + 18f
 
-            // Place pill above box if room exists; otherwise tuck cleanly inside top-left of box
             val pillTop = if (top - textH >= 4f) top - textH else top + 4f
 
             canvas.drawRoundRect(
