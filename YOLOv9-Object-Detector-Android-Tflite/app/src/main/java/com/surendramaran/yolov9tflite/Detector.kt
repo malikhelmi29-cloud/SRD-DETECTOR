@@ -18,7 +18,6 @@ import org.tensorflow.lite.support.image.TensorImage
 import org.tensorflow.lite.support.tensorbuffer.TensorBuffer
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.nio.FloatBuffer
 
 class Detector(
     private val context: Context,
@@ -27,8 +26,7 @@ class Detector(
     private val detectorListener: DetectorListener,
     private val message: (String) -> Unit,
     private val confidenceThreshold: Float = 0.45F,
-    private val maxBoxArea: Float = 0.95F,
-    private val targetClassIds: IntArray? = null
+    private val maxBoxArea: Float = 0.95F
 ) {
 
     private var interpreter: Interpreter
@@ -41,13 +39,6 @@ class Detector(
     private var numChannel = 0
     private var numElements = 0
     private var outputShape = intArrayOf()
-
-    // Pre-allocated reusable buffers to eliminate per-frame GC pauses & JNI loops
-    private var intPixelBuffer: IntArray = IntArray(0)
-    private var floatPlanarBuffer: FloatArray = FloatArray(0)
-    private var nchwByteBuffer: ByteBuffer? = null
-    private var nchwFloatView: FloatBuffer? = null
-    private var reusableOutputBuffer: TensorBuffer? = null
 
     private val imageProcessor = ImageProcessor.Builder()
         .add(NormalizeOp(INPUT_MEAN, INPUT_STANDARD_DEVIATION))
@@ -99,21 +90,11 @@ class Detector(
             outputShape = outShape
             numChannel = outShape[1]
             numElements = outShape[2]
-            reusableOutputBuffer = TensorBuffer.createFixedSize(outputShape, OUTPUT_IMAGE_TYPE)
         }
 
-        if (isNchw && tensorWidth > 0 && tensorHeight > 0) {
-            val numPixels = tensorWidth * tensorHeight
-            intPixelBuffer = IntArray(numPixels)
-            floatPlanarBuffer = FloatArray(3 * numPixels)
-            val byteBuf = ByteBuffer.allocateDirect(4 * 3 * numPixels)
-                .order(ByteOrder.nativeOrder())
-            nchwByteBuffer = byteBuf
-            nchwFloatView = byteBuf.asFloatBuffer()
-        }
-
-        Log.d("YOLO_DEBUG", "Model: $modelPath | Input: ${inputShape?.contentToString()}, NCHW: $isNchw")
-        Log.d("YOLO_DEBUG", "Model: $modelPath | Output: ${outputShape.contentToString()}")
+        Log.d("YOLO_DEBUG", "Model: $modelPath | Input: ${inputShape?.contentToString()}, NCHW: $isNchw, Type: ${interpreter.getInputTensor(0).dataType()}")
+        Log.d("YOLO_DEBUG", "Model: $modelPath | Output: ${outputShape.contentToString()}, Type: ${interpreter.getOutputTensor(0).dataType()}")
+        Log.d("YOLO_DEBUG", "Model: $modelPath | Labels: $labels")
     }
 
     fun restart(isGpu: Boolean) {
@@ -156,28 +137,23 @@ class Detector(
         }
 
         val numPixels = tensorWidth * tensorHeight
-        val pixels = intPixelBuffer
-        val floats = floatPlanarBuffer
-        resizedBitmap.getPixels(pixels, 0, tensorWidth, 0, 0, tensorWidth, tensorHeight)
+        val intValues = IntArray(numPixels)
+        resizedBitmap.getPixels(intValues, 0, tensorWidth, 0, 0, tensorWidth, tensorHeight)
 
-        val inv255 = 1f / 255f
+        val buffer = ByteBuffer.allocateDirect(4 * 3 * numPixels)
+            .order(ByteOrder.nativeOrder())
+
         val greenOffset = numPixels
         val blueOffset = numPixels * 2
 
         for (i in 0 until numPixels) {
-            val pixel = pixels[i]
-            floats[i] = ((pixel shr 16) and 0xFF) * inv255
-            floats[greenOffset + i] = ((pixel shr 8) and 0xFF) * inv255
-            floats[blueOffset + i] = (pixel and 0xFF) * inv255
+            val pixel = intValues[i]
+            buffer.putFloat(i * 4, ((pixel shr 16) and 0xFF) / 255f)
+            buffer.putFloat((greenOffset + i) * 4, ((pixel shr 8) and 0xFF) / 255f)
+            buffer.putFloat((blueOffset + i) * 4, (pixel and 0xFF) / 255f)
         }
-
-        val floatView = nchwFloatView!!
-        floatView.rewind()
-        floatView.put(floats)
-
-        val byteBuf = nchwByteBuffer!!
-        byteBuf.rewind()
-        return byteBuf
+        buffer.rewind()
+        return buffer
     }
 
     fun detect(frame: Bitmap) {
@@ -187,9 +163,8 @@ class Detector(
 
         val resizedBitmap = Bitmap.createScaledBitmap(frame, tensorWidth, tensorHeight, false)
         val imageBuffer = bitmapToInputBuffer(resizedBitmap)
-        if (resizedBitmap !== frame) resizedBitmap.recycle()
 
-        val output = reusableOutputBuffer ?: TensorBuffer.createFixedSize(outputShape, OUTPUT_IMAGE_TYPE)
+        val output = TensorBuffer.createFixedSize(outputShape, OUTPUT_IMAGE_TYPE)
         interpreter.run(imageBuffer, output.buffer)
 
         val bestBoxes = bestBox(output.floatArray)
@@ -210,20 +185,11 @@ class Detector(
 
         val resizedBitmap = Bitmap.createScaledBitmap(frame, tensorWidth, tensorHeight, false)
         val imageBuffer = bitmapToInputBuffer(resizedBitmap)
-        if (resizedBitmap !== frame) resizedBitmap.recycle()
 
-        val output = reusableOutputBuffer ?: TensorBuffer.createFixedSize(outputShape, OUTPUT_IMAGE_TYPE)
+        val output = TensorBuffer.createFixedSize(outputShape, OUTPUT_IMAGE_TYPE)
         interpreter.run(imageBuffer, output.buffer)
 
         return bestBox(output.floatArray) ?: emptyList()
-    }
-
-    private fun isAllowedClass(classIdx: Int): Boolean {
-        val filter = targetClassIds ?: return true
-        for (id in filter) {
-            if (id == classIdx) return true
-        }
-        return false
     }
 
     private fun bestBox(array: FloatArray): List<BoundingBox>? {
@@ -239,7 +205,7 @@ class Detector(
                 val offset = i * 6
                 val conf = array[offset + 4]
                 val maxIdx = array[offset + 5].toInt()
-                if (conf > confidenceThreshold && maxIdx in labels.indices && isAllowedClass(maxIdx)) {
+                if (conf > confidenceThreshold && maxIdx in labels.indices) {
                     var x1 = array[offset]
                     var y1 = array[offset + 1]
                     var x2 = array[offset + 2]
@@ -276,35 +242,20 @@ class Detector(
             return if (boundingBoxes.isEmpty()) null else boundingBoxes
         }
 
-        // Case 2: Standard [1, C, 8400] OR Transposed [1, 8400, C]
+        // Case 2: Standard [1, 8, 8400] OR Transposed [1, 8400, 8]
         val isTransposed = dim1 > dim2
         val numAnchors = if (isTransposed) dim1 else dim2
         val stride = if (isTransposed) dim2 else dim1
-        val filter = targetClassIds
 
         for (c in 0 until numAnchors) {
             var maxConf = confidenceThreshold
             var maxIdx = -1
 
-            if (filter != null) {
-                // Fast path: only scan requested class IDs (e.g. class 0 = person)
-                for (clsId in filter) {
-                    val j = clsId + 4
-                    if (j in 4 until stride) {
-                        val conf = if (isTransposed) array[c * stride + j] else array[c + numAnchors * j]
-                        if (conf > maxConf) {
-                            maxConf = conf
-                            maxIdx = clsId
-                        }
-                    }
-                }
-            } else {
-                for (j in 4 until stride) {
-                    val conf = if (isTransposed) array[c * stride + j] else array[c + numAnchors * j]
-                    if (conf > maxConf) {
-                        maxConf = conf
-                        maxIdx = j - 4
-                    }
+            for (j in 4 until stride) {
+                val conf = if (isTransposed) array[c * stride + j] else array[c + numAnchors * j]
+                if (conf > maxConf) {
+                    maxConf = conf
+                    maxIdx = j - 4
                 }
             }
 

@@ -9,7 +9,6 @@ import android.graphics.Matrix
 import android.os.Bundle
 import android.os.SystemClock
 import android.util.Log
-import android.util.Size
 import android.widget.Toast
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -83,8 +82,7 @@ class MainActivity : AppCompatActivity(), Detector.DetectorListener {
                 detectorListener = this,
                 message = { toast(it) },
                 confidenceThreshold = 0.50F,
-                maxBoxArea = 0.98F,
-                targetClassIds = intArrayOf(0)
+                maxBoxArea = 0.98F
             )
 
             // Stage 2: Custom SRD dress code detector (model.tflite)
@@ -175,7 +173,7 @@ class MainActivity : AppCompatActivity(), Detector.DetectorListener {
             .build()
 
         imageAnalyzer = ImageAnalysis.Builder()
-            .setTargetResolution(Size(640, 480))
+            .setTargetAspectRatio(AspectRatio.RATIO_4_3)
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
             .setTargetRotation(binding.viewFinder.display.rotation)
             .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
