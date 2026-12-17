@@ -59,6 +59,9 @@ class MainActivity : AppCompatActivity(), Detector.DetectorListener {
     private var lastAutoCaptureTime = 0L
     private val autoCaptureCooldownMs = 4000L
 
+    private val recentComplianceHistory = ArrayDeque<Boolean>()
+    private val smoothingWindowSize = 3
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         binding = ActivityMainBinding.inflate(layoutInflater)
@@ -93,7 +96,7 @@ class MainActivity : AppCompatActivity(), Detector.DetectorListener {
                 labelPath = LABELS_PATH,
                 detectorListener = this,
                 message = { toast(it) },
-                confidenceThreshold = 0.25F,
+                confidenceThreshold = 0.18F,
                 maxBoxArea = 0.98F
             )
         }
@@ -261,7 +264,12 @@ class MainActivity : AppCompatActivity(), Detector.DetectorListener {
             personCrop.recycle()
 
             val validItems = rawClothes.filter {
-                it.clsName.lowercase(Locale.US) in compliantClasses
+                when (it.clsName.lowercase(Locale.US)) {
+                    "baju_kurung" -> it.cnf >= 0.18F
+                    "blazer" -> it.cnf >= 0.35F
+                    "necktie" -> it.cnf >= 0.30F
+                    else -> false
+                }
             }
 
             if (validItems.isNotEmpty()) {
@@ -334,6 +342,7 @@ class MainActivity : AppCompatActivity(), Detector.DetectorListener {
 
     override fun onEmptyDetect() {
         latestBoxes = emptyList()
+        recentComplianceHistory.clear()
         runOnUiThread {
             binding.overlay.clear()
             binding.tvStatusTitle.text = "Scanning Corridor..."
@@ -346,8 +355,21 @@ class MainActivity : AppCompatActivity(), Detector.DetectorListener {
     override fun onDetect(boundingBoxes: List<BoundingBox>, inferenceTime: Long) {
         latestBoxes = boundingBoxes
 
-        val violationBox = boundingBoxes.firstOrNull {
-            ViolationStorage.isViolationClass(it.clsName)
+        val hasViolationNow = boundingBoxes.any { ViolationStorage.isViolationClass(it.clsName) }
+        val isCompliantNow = boundingBoxes.isNotEmpty() && !hasViolationNow
+
+        // Update rolling 3-frame history
+        recentComplianceHistory.addLast(isCompliantNow)
+        if (recentComplianceHistory.size > smoothingWindowSize) {
+            recentComplianceHistory.removeFirst()
+        }
+
+        // If compliant in any of the last 3 frames, suppress single-frame violation flicker
+        val smoothedCompliant = recentComplianceHistory.any { it }
+        val violationBox = if (!smoothedCompliant) {
+            boundingBoxes.firstOrNull { ViolationStorage.isViolationClass(it.clsName) }
+        } else {
+            null
         }
 
         var autoLoggedNow = false

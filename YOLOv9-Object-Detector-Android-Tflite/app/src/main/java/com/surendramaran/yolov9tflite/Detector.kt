@@ -2,6 +2,9 @@ package com.surendramaran.yolov9tflite
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.RectF
 import android.os.SystemClock
 import android.util.Log
 import com.surendramaran.yolov9tflite.MetaData.extractNamesFromLabelFile
@@ -40,6 +43,10 @@ class Detector(
     private var numChannel = 0
     private var numElements = 0
     private var outputShape = intArrayOf()
+
+    private var reusablePixels: IntArray? = null
+    private var reusableInputBuffer: ByteBuffer? = null
+    private var reusableOutputBuffer: TensorBuffer? = null
 
     private val imageProcessor = ImageProcessor.Builder()
         .add(NormalizeOp(INPUT_MEAN, INPUT_STANDARD_DEVIATION))
@@ -138,11 +145,16 @@ class Detector(
         }
 
         val numPixels = tensorWidth * tensorHeight
-        val intValues = IntArray(numPixels)
+        val intValues = reusablePixels?.takeIf { it.size == numPixels }
+            ?: IntArray(numPixels).also { reusablePixels = it }
         resizedBitmap.getPixels(intValues, 0, tensorWidth, 0, 0, tensorWidth, tensorHeight)
 
-        val buffer = ByteBuffer.allocateDirect(4 * 3 * numPixels)
-            .order(ByteOrder.nativeOrder())
+        val byteCount = 4 * 3 * numPixels
+        val buffer = reusableInputBuffer?.takeIf { it.capacity() == byteCount }
+            ?: ByteBuffer.allocateDirect(byteCount).order(ByteOrder.nativeOrder()).also {
+                reusableInputBuffer = it
+            }
+        buffer.clear()
 
         val greenOffset = numPixels
         val blueOffset = numPixels * 2
@@ -157,6 +169,30 @@ class Detector(
         return buffer
     }
 
+    private data class LetterboxResult(
+        val bitmap: Bitmap,
+        val scale: Float,
+        val padX: Float,
+        val padY: Float
+    )
+
+    private fun letterbox(src: Bitmap, targetW: Int, targetH: Int): LetterboxResult {
+        val scale = minOf(targetW.toFloat() / src.width, targetH.toFloat() / src.height)
+        val newW = (src.width * scale).toInt()
+        val newH = (src.height * scale).toInt()
+        val padX = (targetW - newW) / 2f
+        val padY = (targetH - newH) / 2f
+
+        val output = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(output)
+        canvas.drawColor(Color.rgb(114, 114, 114))
+
+        val destRect = RectF(padX, padY, padX + newW, padY + newH)
+        canvas.drawBitmap(src, null, destRect, null)
+
+        return LetterboxResult(output, scale, padX, padY)
+    }
+
     fun detect(frame: Bitmap) {
         if (tensorWidth == 0 || tensorHeight == 0 || numChannel == 0 || numElements == 0) return
 
@@ -164,8 +200,15 @@ class Detector(
 
         val resizedBitmap = Bitmap.createScaledBitmap(frame, tensorWidth, tensorHeight, false)
         val imageBuffer = bitmapToInputBuffer(resizedBitmap)
+        if (resizedBitmap !== frame) {
+            resizedBitmap.recycle()
+        }
 
-        val output = TensorBuffer.createFixedSize(outputShape, OUTPUT_IMAGE_TYPE)
+        val output = reusableOutputBuffer
+            ?: TensorBuffer.createFixedSize(outputShape, OUTPUT_IMAGE_TYPE).also {
+                reusableOutputBuffer = it
+            }
+        output.buffer.rewind()
         interpreter.run(imageBuffer, output.buffer)
 
         val bestBoxes = bestBox(output.floatArray)
@@ -184,13 +227,38 @@ class Detector(
             return emptyList()
         }
 
-        val resizedBitmap = Bitmap.createScaledBitmap(frame, tensorWidth, tensorHeight, false)
-        val imageBuffer = bitmapToInputBuffer(resizedBitmap)
+        val lb = letterbox(frame, tensorWidth, tensorHeight)
+        val imageBuffer = bitmapToInputBuffer(lb.bitmap)
+        lb.bitmap.recycle()
 
-        val output = TensorBuffer.createFixedSize(outputShape, OUTPUT_IMAGE_TYPE)
+        val output = reusableOutputBuffer
+            ?: TensorBuffer.createFixedSize(outputShape, OUTPUT_IMAGE_TYPE).also {
+                reusableOutputBuffer = it
+            }
+        output.buffer.rewind()
         interpreter.run(imageBuffer, output.buffer)
 
-        return bestBox(output.floatArray) ?: emptyList()
+        val rawBoxes = bestBox(output.floatArray) ?: return emptyList()
+
+        val origW = frame.width.toFloat()
+        val origH = frame.height.toFloat()
+
+        return rawBoxes.mapNotNull { box ->
+            val x1 = ((box.x1 * tensorWidth - lb.padX) / lb.scale / origW).coerceIn(0F, 1F)
+            val y1 = ((box.y1 * tensorHeight - lb.padY) / lb.scale / origH).coerceIn(0F, 1F)
+            val x2 = ((box.x2 * tensorWidth - lb.padX) / lb.scale / origW).coerceIn(0F, 1F)
+            val y2 = ((box.y2 * tensorHeight - lb.padY) / lb.scale / origH).coerceIn(0F, 1F)
+
+            val w = x2 - x1
+            val h = y2 - y1
+            if (w <= 0.02F || h <= 0.02F) return@mapNotNull null
+
+            box.copy(
+                x1 = x1, y1 = y1, x2 = x2, y2 = y2,
+                cx = (x1 + x2) / 2F, cy = (y1 + y2) / 2F,
+                w = w, h = h
+            )
+        }
     }
 
     private fun bestBox(array: FloatArray): List<BoundingBox>? {
