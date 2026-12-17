@@ -243,9 +243,9 @@ class MainActivity : AppCompatActivity(), Detector.DetectorListener {
         val imgH = frame.height
 
         for (person in persons) {
-            // Add 5% padding so collars/hems aren't clipped
-            val padX = (person.w * imgW * 0.05F).toInt()
-            val padY = (person.h * imgH * 0.05F).toInt()
+            // Add 12% padding so collars/sleeves/hems aren't clipped
+            val padX = (person.w * imgW * 0.12F).toInt()
+            val padY = (person.h * imgH * 0.12F).toInt()
 
             val left = ((person.x1 * imgW).toInt() - padX).coerceIn(0, imgW - 1)
             val top = ((person.y1 * imgH).toInt() - padY).coerceIn(0, imgH - 1)
