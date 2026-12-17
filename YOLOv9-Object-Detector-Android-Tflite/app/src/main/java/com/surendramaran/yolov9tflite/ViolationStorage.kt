@@ -25,7 +25,8 @@ object ViolationStorage {
     fun isViolationClass(className: String): Boolean {
         val clean = className.trim()
         return clean.equals("casual_top", ignoreCase = true) ||
-                clean.equals("non_compliant", ignoreCase = true)
+                clean.equals("non_compliant", ignoreCase = true) ||
+                clean.equals("non-srd", ignoreCase = true)
     }
 
     fun renderAnnotatedBitmap(source: Bitmap, boxes: List<BoundingBox>): Bitmap {

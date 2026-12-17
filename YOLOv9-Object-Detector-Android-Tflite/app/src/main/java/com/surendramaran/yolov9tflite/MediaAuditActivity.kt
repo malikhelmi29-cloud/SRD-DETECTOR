@@ -184,7 +184,7 @@ class MediaAuditActivity : AppCompatActivity() {
                         x1 = person.x1, y1 = person.y1, x2 = person.x2, y2 = person.y2,
                         cx = person.cx, cy = person.cy,
                         w = person.w, h = person.h,
-                        cnf = person.cnf, cls = -1, clsName = "non_compliant"
+                        cnf = person.cnf, cls = -1, clsName = "NON-SRD"
                     )
                 )
             }
