@@ -26,7 +26,8 @@ class Detector(
     private val detectorListener: DetectorListener,
     private val message: (String) -> Unit,
     private val confidenceThreshold: Float = 0.45F,
-    private val maxBoxArea: Float = 0.95F
+    private val maxBoxArea: Float = 0.95F,
+    private val targetClassIds: IntArray? = null
 ) {
 
     private var interpreter: Interpreter
@@ -205,6 +206,7 @@ class Detector(
                 val offset = i * 6
                 val conf = array[offset + 4]
                 val maxIdx = array[offset + 5].toInt()
+                if (targetClassIds != null && maxIdx !in targetClassIds) continue
                 if (conf > confidenceThreshold && maxIdx in labels.indices) {
                     var x1 = array[offset]
                     var y1 = array[offset + 1]
@@ -246,16 +248,30 @@ class Detector(
         val isTransposed = dim1 > dim2
         val numAnchors = if (isTransposed) dim1 else dim2
         val stride = if (isTransposed) dim2 else dim1
+        val targetIds = targetClassIds
 
         for (c in 0 until numAnchors) {
             var maxConf = confidenceThreshold
             var maxIdx = -1
 
-            for (j in 4 until stride) {
-                val conf = if (isTransposed) array[c * stride + j] else array[c + numAnchors * j]
-                if (conf > maxConf) {
-                    maxConf = conf
-                    maxIdx = j - 4
+            if (targetIds != null) {
+                for (clsId in targetIds) {
+                    val j = clsId + 4
+                    if (j < stride) {
+                        val conf = if (isTransposed) array[c * stride + j] else array[c + numAnchors * j]
+                        if (conf > maxConf) {
+                            maxConf = conf
+                            maxIdx = clsId
+                        }
+                    }
+                }
+            } else {
+                for (j in 4 until stride) {
+                    val conf = if (isTransposed) array[c * stride + j] else array[c + numAnchors * j]
+                    if (conf > maxConf) {
+                        maxConf = conf
+                        maxIdx = j - 4
+                    }
                 }
             }
 

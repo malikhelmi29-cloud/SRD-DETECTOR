@@ -74,7 +74,7 @@ class MainActivity : AppCompatActivity(), Detector.DetectorListener {
         cameraExecutor = Executors.newSingleThreadExecutor()
 
         cameraExecutor.execute {
-            // Stage 1: Human gatekeeper (COCO yolov8n.tflite)
+            // Stage 1: Human gatekeeper (COCO yolov8n.tflite, person class 0 only)
             personDetector = Detector(
                 context = baseContext,
                 modelPath = PERSON_MODEL_PATH,
@@ -82,7 +82,8 @@ class MainActivity : AppCompatActivity(), Detector.DetectorListener {
                 detectorListener = this,
                 message = { toast(it) },
                 confidenceThreshold = 0.50F,
-                maxBoxArea = 0.98F
+                maxBoxArea = 0.98F,
+                targetClassIds = intArrayOf(0)
             )
 
             // Stage 2: Custom SRD dress code detector (model.tflite)
@@ -92,8 +93,8 @@ class MainActivity : AppCompatActivity(), Detector.DetectorListener {
                 labelPath = LABELS_PATH,
                 detectorListener = this,
                 message = { toast(it) },
-                confidenceThreshold = 0.45F,
-                maxBoxArea = 0.85F
+                confidenceThreshold = 0.25F,
+                maxBoxArea = 0.98F
             )
         }
 
@@ -198,6 +199,7 @@ class MainActivity : AppCompatActivity(), Detector.DetectorListener {
                 bitmapBuffer, 0, 0, bitmapBuffer.width, bitmapBuffer.height,
                 matrix, true
             )
+            bitmapBuffer.recycle()
 
             latestFrameBitmap = rotatedBitmap
             runTwoStageDetection(rotatedBitmap)
@@ -241,10 +243,14 @@ class MainActivity : AppCompatActivity(), Detector.DetectorListener {
         val imgH = frame.height
 
         for (person in persons) {
-            val left = (person.x1 * imgW).toInt().coerceIn(0, imgW - 1)
-            val top = (person.y1 * imgH).toInt().coerceIn(0, imgH - 1)
-            val right = (person.x2 * imgW).toInt().coerceIn(left + 1, imgW)
-            val bottom = (person.y2 * imgH).toInt().coerceIn(top + 1, imgH)
+            // Add 5% padding so collars/hems aren't clipped
+            val padX = (person.w * imgW * 0.05F).toInt()
+            val padY = (person.h * imgH * 0.05F).toInt()
+
+            val left = ((person.x1 * imgW).toInt() - padX).coerceIn(0, imgW - 1)
+            val top = ((person.y1 * imgH).toInt() - padY).coerceIn(0, imgH - 1)
+            val right = ((person.x2 * imgW).toInt() + padX).coerceIn(left + 1, imgW)
+            val bottom = ((person.y2 * imgH).toInt() + padY).coerceIn(top + 1, imgH)
 
             val cropW = right - left
             val cropH = bottom - top
